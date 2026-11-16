@@ -10,16 +10,16 @@ and [authoring brief](../../dev-docs/DESIGN_BRIEF.md).
 
 This repository implements an ordered, unique-key map over a caller-supplied
 copying store. It owns tree shape, routing fences, leaf links, key policies,
-cursors and structural updates. Its production dependency is **gyldan-store
-only**. It obtains references, transaction types, semantic byte types and the
-base plain-value/store-object constraints through that dependency's contract.
+cursors and structural updates. Its direct production dependencies are **gyldan-store and gyldan-base**. Store
+provides references, transactions and held-value operations; base provides
+semantic quantities, canonical numeric fields, plain-value rules and errors.
 It never names an object table, segment, generation, file or database concept.
 
 An implementation agent may add this repository's headers, focused build
 integration and tests. It must agree a missing store capability with that
 provider, rather than implement one here or edit a dependency. Tests use the
 plain and checking stores and GoogleTest; optional workspace test helpers must
-not be required to instantiate the tree with gyldan-store alone.
+not be required to instantiate the tree with store and base alone.
 
 The owner, initially gyldan-engine, keeps the root and commits transactions.
 Encoding model values as ordered bytes belongs to gyldan-key-encoding and its
@@ -67,8 +67,10 @@ the root the owner must keep; silently continuing with the old root is invalid.
 
 `Root` is a runtime value containing the top-node reference, `Height` and
 `EntryCount`. Empty means a null top, zero height and zero count. A nonempty
-leaf root has height one. `StoredRoot` stores those meanings in canonical
-stored fields and offers transaction-aware assignment, not native assignment.
+leaf root has height one. Root equality compares exactly top reference, height
+and entry count. `StoredRoot` stores those meanings in canonical stored fields,
+is empty when zero-filled, and offers transaction-aware load and assignment,
+not native assignment. Its owner needs no writing initializer for the empty tree.
 
 A root value is meaningful together with the transaction that resolves its
 references. Copying a root to preserve a published view is legitimate; copying
@@ -89,15 +91,21 @@ The operation set remains the proposed one in the requirements:
 | `insert_or_assign` | New root plus named `inserted` or `assigned` result. Assignment preserves count. |
 | `erase` | New root plus named `erased` or `absent` result. Absence performs no write. |
 
-The cursor borrows a transaction that must outlive it. It holds a leaf reference
-and typed slot index, not a naked persistent address or a path back to the root.
-Its current read lease bounds `key()`/`value()` views; a view is invalid after
-advancing or destroying the cursor. A cursor in a published transaction stays
-valid across later publications. Any mutation in its open transaction invalidates
-that transaction's existing cursors and borrowed key/value views. Tests and the
-checking binding detect use after invalidation; users who need stability use a
-published transaction. The proposed `const Value&` can become a lease-backed
-view without changing these semantics.
+The cursor borrows a transaction that must outlive it; creating one from a
+temporary transaction is rejected at compile time. It holds a leaf reference
+and typed slot index, not a path back to the root. Every key view it returns
+remains valid for the lifetime of its published transaction, including after
+advancing or destroying the cursor. Access retains transaction-scoped backing
+or a transaction-scoped read lease; it is not tied to a temporary cursor lease.
+Plain values are returned by value; copied/fixed reference values are returned
+in their runtime form. In an open transaction, the next change to this tree
+invalidates its cursors and returned key views. The checking binding detects
+invalidated use. A cursor at end refuses key, value and next with the named
+`at_end` cursor error.
+
+For test inspection the tree supplies a parents-first node walk with levels,
+keys, separators and links, plus the root-to-target path for a present or absent
+key. These operations also resolve references through their supplied transaction.
 
 Routine absence and end-of-scan do not raise exceptions. Invalid cursor use,
 invalid capacity and count/height exhaustion have local named reasons. Store
@@ -126,27 +134,32 @@ source check uses syntax-aware control-flow inspection and rejects preprocessor
 conditionals in project headers, following the stated C++ standards; scanning
 all project sources does not depend on a chosen platform build.
 
-A leaf contains a typed occupancy, at most `Capacity` key slots and values,
-and `S::stored_ref<Leaf>` for its forward successor. A branch contains a typed
-separator count, at most `Capacity` key slots and `Capacity + 1` child links.
-A child link is an explicit leaf/branch discriminant and the appropriate stored
-reference; a runtime link is the corresponding copyable value. Exact packing
-is local to `nodes`; no native pointer, owning standard container, destructor
-work or virtual function is placed in stored nodes.
+A leaf contains a typed occupancy, `LeafEntries` key/value slots and a stored
+copied reference to its forward successor. A branch contains a typed child
+count, `BranchChildren` child links and one fewer separator slots. Each child
+and root uses one stored node-reference type. The remaining level determines
+whether to use the store's named reference type change to read a leaf or branch;
+no second discriminant or separate per-kind pointer slot is needed. Key policies
+supply distinct leaf and branch object-type tags, so a checking store refuses a
+root read under the wrong policy.
 
-Stored counts and fixed numeric fields use the store's canonical big-endian
-field types. Nodes are zero-filled on creation; unused slots and padding stay
-canonical. Key and value types must satisfy the provider's registered stored
-object/field rules, including no embedded process address. `PlainValue` alone
-cannot prove that recursively, so layout registration and negative compile
-tests accompany the concept check. Fixed-size values are copied through their
-canonical stored representation; an arbitrary native struct's padding is not a
-portable on-disk encoding.
+No native pointer, owning standard container, destructor work or virtual
+function is placed in stored nodes. Base's big-endian fields encode every count,
+height and stored key length; no byte-order marker is stored. Fixed-size keys
+and plain values retain the bytes supplied by the caller. Reference values use
+`store::Held<S, Value>` and transaction-aware semantic assignment; runtime
+reference bytes are never copied into stored nodes. The admitted values are
+exactly `store::HeldValue`: plain values, copied references and fixed references,
+including null. Base/store own admissibility checks; the tree adds no competing
+value concept or requirement to convert all plain caller data to another format.
+Nodes begin zero-filled, and structural padding and unused slots stay zero.
 
-`Capacity` is a typed compile-time configuration, at least three. Tests use
-three, four and other small capacities; a production default is a tuning choice,
-not a new format requirement. Capacity and key/value layout identify an
-instantiation and must not change while reading its stored objects.
+Capacities are separate compile-time parameters: 64 entries per leaf and 64
+children per branch by default. A leaf capacity below two or branch capacity
+below three is rejected at compile time. Keys, stored keys and values requiring
+alignment above eight bytes are also rejected. Tests use independent tiny
+odd/even capacities. Capacity and key/value layout identify an instantiation
+and must not change while reading its stored objects.
 
 ## Key policies
 
@@ -155,13 +168,13 @@ is `order(tx, given, stored)`. Search never compares two stored keys, including
 during split, merge or checking. A policy can inspect a stored key through the
 supplied transaction; successful comparison does not allocate.
 
-`FixedKeys<Key, Compare>` accepts a fixed-size canonical key representation and
-the caller's comparator. The comparator supplies a total ordering consistent
-with unique-key equality. `ByteKeys` orders unsigned bytes lexicographically,
+`FixedKeys<Key, Compare>` accepts a fixed-size plain key without requiring a
+default constructor. Its stateless comparator is made afresh for each use and
+defaults to ascending order. Comparator-equivalent keys identify one entry. `ByteKeys` orders unsigned bytes lexicographically,
 with the shorter prefix first; empty keys and embedded zero bytes are ordinary
 keys. Its stored key has a typed length, inline bytes for short keys, and a
-stored fixed reference for longer bytes. The inline threshold is a local
-configuration included in the layout identity. Long bytes are allocated and
+stored fixed reference for longer bytes. The inline threshold defaults to 32 bytes and must be a nonzero multiple of
+eight, checked at compile time; it is included in the layout identity. A short key stays entirely inline. Long bytes are allocated and
 written once; separators and leaves can reference the same immutable payload.
 
 The requirements' `keep(tx, given) -> stored` sketch needs a preparation form
@@ -172,7 +185,12 @@ key into a runtime descriptor; install assigns its stored fields without
 allocating. Only insertion of a genuinely new key invokes `prepare_new`.
 Replacing an equal key retains its stored key. Moving a separator or merging
 nodes captures/installs existing descriptors and does not duplicate long bytes.
-`view_of` produces the cursor's transaction-bound key view. These adaptations
+Long-key comparison reads the fixed payload only after the inline bytes tie
+and both operands continue past them; a short comparison never reads a payload.
+A long key may occupy any single fixed object the store accepts. Allocation
+refusal `too_large` propagates unchanged and leaves the tree unchanged; the tree
+adds no length cap. `view_of` produces the transaction-bound key view and checks
+the returned full bytes against the inline prefix. These adaptations
 are local policy spelling, not new operations imposed on gyldan-store.
 
 ## Algorithms and invariants
@@ -209,7 +227,7 @@ For a new key with spare capacity, prepare its key descriptor and the writable
 leaf, shift slots through captured descriptors, and insert. The top reference
 and height remain unchanged; only the returned count increases.
 
-For a full leaf, form the `Capacity + 1` entry sequence in runtime staging,
+For a full leaf, form the `LeafEntries + 1` entry sequence in runtime staging,
 split deterministically at its midpoint, and retain the existing leaf reference
 for the left half. Create a right leaf. Set `right.next` to the former successor
 and `left.next` to the right reference. No predecessor is copied: its stable
@@ -259,8 +277,11 @@ Root collapse is performed in the same operation, not deferred. Tests exercise
 deletion along a whole boundary path where both leaf and internal ancestors
 become sparse, including this no-sibling case. A valid final shape has no empty
 non-root leaf and no mergeable underfull sibling pair left on the affected path.
-This is a relaxed occupancy tree, not a claim of strict half-full nodes after
-every erase.
+This local answer to BPT-15 permits non-root branches with one child; a
+nonempty top branch has at least two. A branch with zero children or more than
+its capacity is damaged. An emptied tree has the canonical null root. These
+choices settle the shape exceptions in BPT-51 and BPT-52 without claiming
+strict half-full occupancy after every erase.
 
 Unchanged parents may retain stale-but-valid fence values. Removing a child
 removes its adjacent fence; the surviving left child inherits the union of the
@@ -318,32 +339,41 @@ necessarily accompanies a changed top.
 
 ## Acceptance tests and requirement coverage
 
-The repository owns a GoogleTest typed suite instantiated on PlainStore and
-TestStore, with no mapped files, object table or generations. The engine owns
+The repository owns a reusable GoogleTest model suite typed over worlds and
+instantiated on PlainStore and TestStore, with no mapped files, object table or
+generations. Exact counter and corruption tests are separate local suites;
+they do not add checking-store capabilities to the exported model suite. The engine owns
 integration tests of its chosen tree bindings. Tests of provider correctness
 remain the store's conformance suite, not a second implementation here.
 
 | Requirements | Design and acceptance checks |
 | --- | --- |
-| BPT-1, BPT-2 | Compile the public header and full tree suite using store alone; inspect includes and instantiate an independent test store. |
-| BPT-3 | Compile-time read/write transaction restrictions; checking-store wrong-transaction and expired-cursor cases. |
-| BPT-4 | Node layout checks; move every writable copy, then exercise child and next links without retaining addresses. |
-| BPT-5 | Root count/top/height assertions after every operation; root-holder preflight and stored-root round trip. |
-| BPT-10, BPT-11 | Long seeded insert/assign/erase runs against `std::map`; compare find, lower_bound, size and every scan after each step. |
-| BPT-12 | Count leaf traversal and branch reads: after initial descent, crossing a leaf adds no root search. |
-| BPT-13, BPT-14 | Keep multiple published roots/transactions alive through replace, erase, merge and rebuild-to-empty; each retains its original map. |
-| BPT-15 | Delete every key order for tiny fixtures; empty boundary leaves, underfull nonmergeable pairs, left/right merges, unary chains and root collapse; check all lower bounds and links. |
-| BPT-20 | Instantiate a custom non-byte key policy and a comparator that permits only given-to-stored calls. |
-| BPT-21 | Fixed keys with reversed caller ordering; bytes with empty keys, embedded zero/high bytes, prefixes and multi-kilobyte lengths. |
-| BPT-22 | Count fixed payload creation once per new long key; compare and scan through transactions after node moves; separator moves do not duplicate payloads. |
-| BPT-23 | Instrument policy calls and make stored-to-stored comparison impossible at compile time. |
-| BPT-24 | Compile-time accepted/refused values and registered layouts; canonical unused bytes and no persistent addresses. |
-| BPT-30 | Exact per-node writable/copy counts for replace, insertion with room and nonstructural erase, including repeated writes in one transaction. |
-| BPT-31 | Trace parent copies only for splits/removals; deleting a separator's former minimum does not refresh it; unchanged top/count preserves root value. |
-| BPT-32 | Run the complete suite with tiny odd/even capacities and reject unsupported capacities. |
-| BPT-33 | Repeat operations and failure schedules in fresh stores, compare ordered calls and canonical stored representations. |
-| BPT-40 | Build independent trees, reject sharing in checking fixtures, and ensure mutation of one never changes the other. |
-| Required failure tests | Fail each creation/copy allocation in insert and erase preparations, including cascading splits/merges. Compare the still-open tree and all published trees to their pre-operation models, then continue using the same transaction. |
+| BPT-1, BPT-2 | Compile the public header and full suite using store and base alone; no other Gyldan dependency. |
+| BPT-3 | Compile-time read/write transaction restrictions; checking-store wrong-transaction and expired-access cases. |
+| BPT-4, BPT-8 | Three-level trees use named type changes for every child/top access; policy tags reject a different key policy; exercise find, scan, insert and erase after copies move. |
+| BPT-5, BPT-6, BPT-7 | Top/height/count and equality after every mutation; persist/reload a zero-filled owner, empty root and populated stored root. |
+| BPT-9 | Known counts, heights and key lengths have big-endian bytes; caller key/value bytes are preserved. |
+| BPT-10, BPT-11 | Seeded insert/assign/erase sequences versus `std::map`; find, lower_bound, size and full scans after each step. |
+| BPT-12 | After initial descent, crossing a leaf adds no root search. |
+| BPT-13, BPT-14 | Retain every published root through replace, erase, merge and emptying; abandoned work is invisible. |
+| BPT-15 | Exhaust tiny deletion orders, underfull pairs, left/right merges, unary paths, empty boundary leaves and root collapse; check links and lower bounds. |
+| BPT-16, BPT-17 | Named end errors; reject temporary transactions; retain keys after cursor advance/destruction and later publication; detect open-transaction invalidation. |
+| BPT-18 | Parents-first node walk and present/absent-key paths expose levels, keys, separators and links. |
+| BPT-19, BPT-20, BPT-21 | Custom policy; descending fixed keys and correct descending lower_bound; unsigned bytes, empty/prefix/embedded-zero/high-byte and multi-kilobyte keys. |
+| BPT-22, BPT-23 | One long-key payload per insertion; only caller-to-stored comparisons; shared separators survive copying. |
+| BPT-24, BPT-27 | Plain, copied-reference and fixed-reference values, including null, round-trip in runtime form across every transaction. |
+| BPT-25, BPT-26 | Inline boundary fixtures at default 32 and small thresholds; no external short-key allocation; compile-time rejection of zero/nonmultiples of eight. |
+| BPT-28, BPT-29 | Stateful comparators refused; fresh stateless descending/equivalence comparators; typed-number keys with no default constructor. |
+| BPT-30, BPT-31, BPT-36 | Exact one-leaf first-copy and zero repeat-copy counts; parent copies only for splits/removals; stale routing fences avoid ancestor updates. |
+| BPT-32, BPT-43 | Independent tiny leaf/branch capacities, defaults of 64 each and compile-time lower-bound refusals. |
+| BPT-33 | Repeat operation/failure schedules and compare ordered store-call traces. |
+| BPT-34, BPT-35 | Count long-key reads only on prefix ties, zero short-key reads, and no key writes on replace/split/separator reuse; resolve the damage-check tension below. |
+| BPT-40 | Independently built trees have disjoint nodes; root copies are aliases of one tree, not mutable forks. |
+| BPT-41, BPT-42 | Reject over-aligned keys/stored keys/values at compile time; oversized single-object keys propagate `too_large` without changing the tree. |
+| BPT-50 | Corrupt long/short length-reference pairing, target kind/length and full-key prefix; assert the required named damage reasons on compare/read, subject to the unresolved comparison check below. |
+| BPT-51, BPT-52 | Reject excessive leaf/branch counts, zero-child branches, null top with nonzero fields, and nonnull top with zero height/count. Test permitted non-root unary branches. |
+| BPT-60, BPT-61 | Export the model suite as a typed world header using only CopyingStore plus begin/publish/abandon/latest; instantiate plain/checking worlds and a minimal world with no counters. |
+| Required failure tests | Fail every creation/copy allocation during insert and erase, including cascades; compare open/published trees to pre-call models and continue the same transaction. |
 
 The invariant checker walks each node once, reconstructs caller-key views for
 ordering checks, verifies inherited fences, reachable counts, equal leaf depth
@@ -365,13 +395,14 @@ long randomized runs supplement small exhaustive deletion cases.
 5. Add byte-key storage, policy preparation/capture/install and long-prefix
    fixtures. Validate deterministic traces, stored-root owner integration and
    published cursor lifetimes.
-6. Run isolated suite and syntax checks on all supported platforms. Supply the
-   engine with the provider contract and a small insert/erase/scan integration
+6. Export the world-based model suite and run its minimal-provider fixture.
+   Run the isolated suite and syntax checks on all supported platforms. Supply
+   the engine with the provider contract and a small insert/erase/scan integration
    example that needs no knowledge of the tree's internals.
 
 Completion requires every row above, all creation failure points, exact cost
-counts and no forbidden production dependency. No implementation or runtime
-test was executed to produce this design.
+counts, resolution of the comparison/damage ambiguity below and no forbidden
+production dependency. No implementation or runtime test was executed to produce this design.
 
 ## Design rationale and remaining decisions
 
@@ -382,8 +413,26 @@ Implementation needs the store contract and this design's algorithms, not the
 other member designs.
 
 The underfull-node question in the requirements is resolved here by merge-only
-relaxed occupancy. The exact node capacity, inline-key threshold, header names
-and prepared-policy signatures are local implementation choices to validate.
+relaxed occupancy. Capacity and inline-threshold defaults and valid ranges
+are fixed by the requirements; chosen valid overrides, header names and
+prepared-policy signatures remain local implementation choices to validate.
 The store owns lease and prepared-install spelling. The engine owns root-holder
 preflight and the transaction surrounding several container operations. None
 of these choices authorizes a dependency or requirement change.
+
+### Long-key comparison and damaged-target validation
+
+BPT-34 allows a fixed-key-object read only when inline bytes tie and both keys
+continue. BPT-50 also requires comparison to reject a target of the wrong kind
+or length. A comparison decided by different inline bytes cannot inspect those
+target facts through the ordinary fixed-object read without violating BPT-34.
+Inline length/reference consistency is locally checkable, and read-back can
+validate the complete target and prefix, but neither resolves the comparison
+case. No additional store metadata interface is authorized by this design.
+
+The requirement owner must clarify whether target validation is conditional on
+following a long key, or whether a specific existing metadata operation counts
+outside BPT-34. Acceptance must include a mismatched target with unequal inline
+prefixes. This ambiguity blocks claiming simultaneous BPT-34/BPT-50 completion;
+it does not block implementing the other tree operations. No requirement is
+weakened here and no dependency change is presumed necessary.
