@@ -1,405 +1,184 @@
-# gyldan-bplus-tree: requirements
+# gyldan-bplus-tree requirements
 
-Status: 16 November 2026. Requirements, with proposed interfaces. A signature
-marked *proposed* is a starting point, not a decision.
+Status: 17 November 2026. Consolidated after the user's reference-key and
+reserved-slot decisions. These replace the earlier copied-node and 32-byte
+prefix requirements. [DESIGN.md](DESIGN.md) gives the algorithms and
+[API.md](API.md) the proposed implementation interface.
 
-## Purpose
+## Scope and dependencies
 
-gyldan-bplus-tree is an ordered map: a copy-on-write B+ tree whose nodes live
-in a store. It is the structure a database keeps its sorted tables in, and the
-one an index is scanned through.
+An ordered unique-key B+ tree, a transactional canonical-key pool using the same
+engine, and a prepared operation joining pool/index insertion. The generic core
+uses gyldan-base/store and a substitutable allocator/slot binding. Radix-map is
+a binding dependency, not a concrete type named by the generic algorithms.
+Query, engine, object-table, generations and OS components are not core imports.
 
-## Where it sits
+## Store and representation
 
-- **Uses:** [gyldan-store](../../gyldan-store/dev-docs/REQUIREMENTS.md), and
-  [gyldan-base](../../gyldan-base/dev-docs/REQUIREMENTS.md) directly, for
-  typed numbers, byte counts, the plain-value rule, the numbers with a fixed
-  byte order and the shared error. Nothing else of gyldan.
-- **Used by:** [gyldan-engine](../../gyldan-engine/dev-docs/REQUIREMENTS.md).
-  See [the repository map](../../dev-docs/repo-map.md).
-- **Rules for the code:**
-  [C++ coding standards](../../dev-docs/CPP_CODING_STANDARDS.md).
+- **BPT-1.** Template the tree over binding, key policy, value and capacity.
+  References/IDs/contexts come from the supplied binding/store; name no concrete
+  segment, generation or pointer implementation.
+- **BPT-2.** The core and framework-independent binding contract require only
+  base/store among Gyldan providers. Shared-pointer fixture tests need no mapped
+  store. Explicit radix integration tests additionally require radix-map.
+- **BPT-3.** Every accessing operation takes its snapshot or writer context.
+  Changes require the open writer; publication remains the owner's operation.
+- **BPT-4.** Nodes have immutable descriptors with distinct reserved IDs for all
+  mutable fields. Field bindings, not descriptor bytes, are versioned. Branches
+  and leaf links use supplied references; their target kind follows level.
+- **BPT-5.** Owners keep the runtime root: top descriptor, height and count.
+  Every mutation returns its resulting root for owner installation.
+- **BPT-6.** Empty/root queries are pure runtime inspections. Equality compares
+  top, height and count; copying a root does not create an independent tree.
+- **BPT-7.** Zero-filled StoredRoot is empty. Loads/assignments are context-aware
+  and use admitted stored fields and prepared owner writes.
+- **BPT-8.** Stable key-policy/layout identities distinguish leaf/branch objects.
+  Reject incompatible policy, capacity, kind, level or domain on access.
+- **BPT-9.** Internal counts, heights, lengths, IDs and other numeric metadata
+  are big-endian. Caller plain key/value bytes are preserved. Persist no native
+  process pointers, byte-order marker, vtable or nontrivial node destructor.
 
-## Requirements
+## Behavior
 
-### Written against a store
+- **BPT-10.** One value per policy-equivalent key, in policy order.
+- **BPT-11.** Offer find, lower_bound, begin/next, traversal, size, insert/assign
+  and erase, with named inserted/assigned and erased/absent outcomes.
+- **BPT-12.** Scans descend once and then follow forward leaf links, without
+  another root search for each leaf.
+- **BPT-13.** Erase removes the key from the writer and later published states.
+- **BPT-14.** Every retained published root/context pair continues to read its
+  original contents through later changes.
+- **BPT-15.** Merge fitting siblings deterministically; remove empty leaf paths,
+  repair links and collapse unary roots. Current reachable shape shrinks.
+  Non-root unary branches are allowed; physical reclamation is separate.
+- **BPT-16.** End cursors refuse key/value/next with named at_end.
+- **BPT-17.** Published cursors and key views live with their context. Writer
+  cursors/views are invalidated by the next change to their tree. Reject
+  temporary contexts and detect invalidation in checking bindings.
+- **BPT-18.** Supply parents-first node inspection and root-to-target paths
+  exposing keys/fences, references, levels and reserved positions for tests.
+- **BPT-19.** lower_bound follows policy order, including descending fixed keys.
 
-- **BPT-1.** The tree takes the store as a template parameter and takes its
-  pointer types from it. It names no particular pointer, table, segment or
-  generation.
-- **BPT-2.** The tree, and every test of it, builds and runs with gyldan-store
-  and gyldan-base alone. Its tests use the plain store and the test store.
-- **BPT-3.** Every operation takes the transaction it is done in. A read
-  takes a published transaction or the open one; a change takes the open one.
-- **BPT-4.** A node is a copied object of the store. A node refers to its
-  children, and a leaf to the next leaf, by the store's reference. A branch
-  holds one kind of stored reference for a child, and a root one kind for its
-  top node. The tree reads what such a reference names as a leaf or as a
-  branch by the level it is at, through the reference's named change of type
-  (STORE-9).
-- **BPT-5.** A tree is reached from its root value: the top node, the height
-  and the number of entries. The owner keeps the root. Every operation that
-  changes the tree returns the new root for the owner to store.
-- **BPT-6.** A root value says whether its tree is empty, and gives its height
-  and its number of entries. Two root values are equal exactly when the top
-  node, the height and the number of entries are the same.
-- **BPT-7.** A root is kept inside an owner's object as a stored root. A
-  stored root in zero-filled memory is the empty tree, so a newly created
-  owner holds an empty tree without initialising it.
-- **BPT-8.** A tree's leaves and branches carry object types named by its key
-  policy. A checking store therefore refuses a root read as a tree of another
-  key policy.
-- **BPT-9.** Every number the tree keeps in a node, a stored root or a stored
-  key (a count, a height, a length) is held in gyldan-base's numbers with a
-  fixed byte order, which is big-endian (BASE-40). Nothing the tree stores
-  records a byte order. A caller's fixed-size key and plain value are held as
-  the bytes the caller gives.
+## Keys and values
 
-### Behaviour
+- **BPT-20.** Key policies distinguish borrowed lookup probes, insertion inputs,
+  stored representations and returned views. Comparison is probe-to-stored;
+  descriptor/field moves use semantic captures.
+- **BPT-21.** Supply fixed-key and unsigned byte-string policies. Byte strings
+  include empty, embedded-zero/high-byte and arbitrarily long supported keys.
+- **BPT-22.** Every variable-length key is one immutable key allocation with
+  canonical kind/length metadata. Tree key positions contain its stored fixed
+  reference, including for empty and short keys.
+- **BPT-23.** Production ordering calls compare a lookup probe with a stored
+  key through the supplied context. No semantic field decoding or numeric
+  pointer-address ordering is used for byte keys.
+- **BPT-24.** Values use Store HeldValue/held/read semantics: plain data and
+  supported fixed/copied references of the supplied provider.
+- **BPT-25.** Neither byte-key policy caches an inline prefix in tree nodes.
+  Returning a key exposes the complete byte sequence.
+- **BPT-26.** There is no InlineBytes parameter or 32-byte key threshold.
+  Both byte-key tree instantiations compare full referenced bytes as needed.
+- **BPT-27.** Persist reference values in their stored form; return runtime
+  references. Present null/zero values are distinct from absent positions.
+- **BPT-28.** Fixed comparators are stateless, constructed afresh, and default
+  to ascending order. Comparator-equivalent keys identify one entry.
+- **BPT-29.** Fixed caller keys need no default constructor.
 
-- **BPT-10.** It maps keys to values, in key order, with one value per key.
-- **BPT-11.** It offers: find a key; the first entry at or after a key; the
-  first entry; stepping to the next entry; visiting every entry; the number
-  of entries; inserting or replacing an entry; and erasing an entry.
-- **BPT-12.** A range scan follows the leaves in order without going back to
-  the root for each one.
-- **BPT-13.** Erasing removes a key from the transaction being built. A key
-  erased in one transaction is not found in it or in any later one. Earlier
-  published transactions still hold it.
-- **BPT-14.** A published transaction reads the tree as it was when that
-  transaction was published, however many changes follow.
-- **BPT-15.** What becomes of a leaf that erasing leaves empty or nearly
-  empty, and of the links to it, follows open decision 1. Scans stay correct
-  and a tree that shrinks does not keep its size.
-- **BPT-16.** A cursor that has passed the last entry is at the end. Asking a
-  cursor at the end for its key or its value, or stepping it, is refused with
-  a named error.
-- **BPT-17.** A cursor, and every key it gives, stays valid for as long as its
-  published transaction is held. In the open transaction they stay valid only
-  until the next change to the tree. Making a cursor from a temporary
-  transaction does not compile.
-- **BPT-18.** For tests, the tree offers a walk over its nodes: every node
-  with its level, parents first; and the nodes from the top to the leaf that
-  holds, or would hold, a key. A node's keys, separators and links can be read
-  through the walk.
-- **BPT-19.** Order means the key policy's order. Under a descending
-  comparison, the first entry at or after a key is the first whose key is not
-  greater than it.
+## Cost, shape and determinism
 
-### Keys and values
+- **BPT-30.** Ordinary edits do not copy or rewrite immutable node descriptors.
+  They prepare the changed field bindings and resulting root/count.
+- **BPT-31.** Splits/merges redistribute references and create the needed
+  structure. Interned key payloads are never copied merely for a node change.
+- **BPT-32.** Leaf-entry and branch-child capacities are independent compile-time
+  policies; tests can select tiny odd/even capacities.
+- **BPT-33.** The same operation/failure schedule and binding configuration
+  produces deterministic ordered provider calls; no address-based choices.
+- **BPT-34.** Byte-key comparisons may follow key references without a prefix
+  gate. Successful comparisons allocate nothing; validate payloads when accessed.
+- **BPT-35.** Replacement, shifting, splitting, merging and separator reuse do
+  not reintern keys or duplicate their bytes.
+- **BPT-36.** Batch related slot updates so shared radix paths are not copied
+  independently per field. Test descriptor immutability and binding copies
+  separately; ordinary replacement may still allocate a versioned value payload.
 
-- **BPT-20.** Keys follow a key policy given as a template parameter. The
-  policy says what a caller's key is, what a node holds for it, and how the
-  two compare.
-- **BPT-21.** Two key policies are supplied: fixed-size keys with a comparison
-  the caller gives, and byte-string keys compared as unsigned bytes, shorter
-  prefix first. A byte-string key may be of any length the store can hold as
-  one fixed object (BPT-42).
-- **BPT-22.** A byte-string key longer than the policy's inline size is a long
-  key. The node holds its length and its first inline bytes; the whole key is
-  in a fixed object of the store, written once in the transaction that
-  inserts the key and never changed. A comparison follows it through the
-  transaction.
-- **BPT-23.** Every comparison the tree makes is between a caller's key and a
-  stored key. It never compares two stored keys.
-- **BPT-24.** A value is of a fixed size. It is plain data, or a reference of
-  the same store: to a copied object or to a fixed object. That is what
-  gyldan-store lets a structure hold (STORE-16).
-- **BPT-25.** A byte-string key no longer than the inline size is held whole
-  in the node. Nothing is written outside the node for it.
-- **BPT-26.** The inline size is a parameter of the byte-string policy: a
-  nonzero multiple of eight bytes, 32 by default. Any other size is refused at
-  compile time. Tests set it small, so that most of their keys are long.
-- **BPT-27.** A value that is a reference is held in the node in the
-  reference's stored form. It is given to the tree, and read back from it, in
-  the runtime form. A null reference is a value like any other (STORE-17).
-- **BPT-28.** The fixed-size policy takes a comparison that has no state and
-  is made afresh for each use. The default is ascending. Keys the comparison
-  holds equivalent are one key.
-- **BPT-29.** A fixed-size key needs no default constructor, so a typed number
-  is a key.
+## Limits and damaged contents
 
-### Cost
+- **BPT-40.** Independent trees never share mutable slots or descriptors.
+  They intentionally may share canonical immutable key allocations.
+- **BPT-41.** Keys, held keys and values obey base/store admissibility and
+  eight-byte maximum alignment. Runtime handles are not persistent plain data.
+- **BPT-42.** A key must fit one allocator object, including its metadata and
+  alignment. Propagate the allocator's named too_large without visible changes;
+  impose no independent arbitrary key-length limit.
+- **BPT-43.** Defaults remain 64 leaf entries and 64 branch children.
+  Reject leaf capacity below two or branch capacity below three at compile time.
+- **BPT-50.** Reject null/missing/malformed key targets, wrong kind, length or
+  extent with shared named damage errors before unsafe byte access.
+- **BPT-51.** Reject out-of-capacity counts, missing occupied bindings,
+  zero-child reachable branches and malformed links. Non-root unary branches
+  are valid; nonempty branch roots have at least two children.
+- **BPT-52.** Reject root-part disagreements and invalid top level/layout.
+  An emptied tree has the canonical null root, not an empty reachable node.
 
-- **BPT-30.** Changing an entry in a leaf that has room copies that leaf and
-  nothing else: not its parent, not its neighbours, not the root.
-- **BPT-31.** A parent is copied only when a child splits or is removed. The
-  root value changes only when the top node changes or the number of entries
-  changes.
-- **BPT-32.** The number of entries a node holds is a parameter, so that tests
-  can use tiny nodes and reach every split and merge at small sizes.
-- **BPT-33.** For the same sequence of operations the tree makes the same
-  calls to the store.
-- **BPT-34.** A comparison with a long key reads the key's fixed object only
-  when the bytes held in the node tie and both keys continue past them. A
-  comparison with a short key reads nothing outside the node.
-- **BPT-35.** Replacing the value of an existing key writes no key object: the
-  policy's stored form of a key is made only when a key is inserted. Copying
-  or splitting a node, or using a key as a separator, copies what the node
-  holds for the key and shares the key's fixed object.
-- **BPT-36.** A node is copied at most once in a transaction. Replacing values
-  in a leaf the transaction has already copied copies nothing and creates
-  nothing.
+## Portable test suite
 
-### Limits
+- **BPT-60.** Export GoogleTest model suites typed over worlds. Compare long
+  seeded insert/replace/erase sequences with std::map and retain snapshots.
+- **BPT-61.** Exported suites require only the declared allocator/binding and
+  world begin/publish/abandon/latest operations, not diagnostics or counters.
+  Exact allocation/corruption tests remain separate.
 
-- **BPT-40.** A tree belongs to one root. Two roots never share nodes. Making
-  a second tree from a first means building it.
-- **BPT-41.** A key, a stored key or a value that needs a stricter alignment
-  than a word of eight bytes is refused at compile time. This is the
-  plain-value rule of gyldan-base (BASE-50).
-- **BPT-42.** A key the store cannot hold as one fixed object is refused: the
-  store's named refusal of the allocation, `too_large` (STORE-29), reaches
-  the caller, and the insert leaves the tree as it was. A key is refused for
-  its length in no other case.
-- **BPT-43.** The capacity of BPT-32 is given separately for leaves (entries)
-  and for branches (children), and is 64 for each by default. A leaf of fewer
-  than two entries, or a branch of fewer than three children, is refused at
-  compile time.
+## Interning and coordinated changes
 
-### Damaged contents
+- **BPT-70.** Use one engine with direct/interning and canonical-reference
+  adoption policies. Both use unsigned bytewise ordering, shorter prefix first.
+- **BPT-71.** Interning receives an allocator, open writer, pool root and
+  borrowed process-memory bytes. A miss allocates/copies exactly one key;
+  a hit reuses its canonical reference.
+- **BPT-72.** The pool stores that reference as its key and value initially.
+  Target insertion adopts the same allocation. Pool insertion never recursively
+  invokes interning.
+- **BPT-73.** Both trees accept borrowed byte spans for lookup and lower_bound.
+  Read-only probes/zigzag seek bounds never cause persistent interning.
+- **BPT-74.** Pool and target updates share a domain and operation preparation
+  boundary. Prepare both trees and owner root writes before any installation.
+- **BPT-75.** On any preparation failure, both visible trees/roots and earlier
+  successful writer work are unchanged. Same-transaction retries work.
+- **BPT-76.** Publish affected roots and slot state in one transaction.
+  Abandonment does not expose new keys or reuse invalid escaped handles.
+- **BPT-77.** Pool scope is an allocator/publication domain; reject incompatible
+  canonical handles. Do not introduce cross-domain sharing or a global mutable
+  pool visible outside snapshots.
+- **BPT-78.** Removing a target entry does not free its interned key. First-build
+  retention lasts with its domain; eviction/reclamation are separate policies.
+- **BPT-79.** Query receives complete borrowed keys for field-aware processing.
+  Tree/pool byte comparison itself has no query/key-encoding dependency.
 
-Stored bytes that are not what the tree wrote are refused with the shared
-error of gyldan-base (BASE-61), each with one of its named reasons (BASE-63).
+## Required acceptance
 
-- **BPT-50.** A stored byte-string key whose length, reference and key object
-  do not agree is refused as damaged, when it is compared and when it is read
-  back. The cases are: a long length with no key object; a short length with
-  one; a reference to something that is not a key object; and a key object of
-  another length. A key object that does not start with the node's inline
-  bytes is refused when the key is read back.
-- **BPT-51.** A leaf that records more entries than its capacity, or a branch
-  that records more children than its capacity or fewer than a branch can
-  have, is refused as damaged. A branch has at least two children unless the
-  answer to open decision 1 says otherwise.
-- **BPT-52.** A stored root whose parts disagree is refused as damaged when it
-  is read: no top node with a height or with entries, or a top node with no
-  height. A top node with no entries is refused too, unless the answer to
-  open decision 1 leaves an emptied tree with a node.
+Test descriptor bytes/IDs across middle inserts and replacements; every split,
+merge, unary path and empty/rebuild sequence; leaf-chain order after each erase;
+every lower_bound and cursor-end case; strict/descending fixed comparisons;
+reference values and nulls; complete large byte keys; root/facade round trips;
+wrong-domain/expired/invalidated access; and deterministic traces.
 
-### Tests another repository runs
+Test all new-key hit/miss combinations and shared references between pool/target;
+all joint failure points, after earlier successful operations in the writer;
+a stored pool key not duplicated as the pool value or target key payload;
+retained snapshots through failures/abandonment; and read-only query seek bounds.
 
-- **BPT-60.** The test of the tree against a model in memory is supplied in a
-  form another repository can run on a store of its own. It is a typed test
-  over worlds (TEST-2). A world names a store that offers copied objects, and
-  how a transaction on it is opened, published, abandoned and held.
-- **BPT-61.** That test asks nothing of a store beyond gyldan-store's
-  definition and those four calls. It uses no counts and nothing else that
-  only the test store has.
+Run allocator/slot conformance over the shared_ptr fixture and radix integration,
+with real construction/destruction in the fixture. Persisted node restrictions
+must stay unchanged. Run Debug/Release via GCI on the existing seven targets,
+sanitizers, every public header, source rules and installed/multi-TU consumers.
+See [VALIDATION.md](VALIDATION.md) for the executed coverage and remaining scope limits.
 
-## Interface (proposed)
+## Scope boundaries
 
-Namespace `gyldan::bplus_tree`. `S` is the store, `tx` a transaction.
-
-```cpp
-class EntryCount;       // typed number: zero(), next()
-class Height;           // typed number: none() for the empty tree, leaf(), above()
-class LeafEntries;      // typed number: the most entries a leaf holds
-class BranchChildren;   // typed number: the most children a branch has
-
-class NodeCapacity {    // BPT-32, BPT-43; a template argument
-public:
-    static constexpr NodeCapacity standard() noexcept;                  // 64 and 64
-    static constexpr NodeCapacity of(LeafEntries, BranchChildren);      // at least 2 and at least 3
-};
-
-// What a tree holds as a value (BPT-24, BPT-27, BPT-41) is gyldan-store's
-// store::HeldValue: plain data, or S::ref<T> or S::fixed_ref<T>. `Value` names
-// the runtime form. A node holds it as store::Held<S, Value>. The tree defines
-// no concept of its own for it.
-template<class S, class KeyPolicy, store::HeldValue<S> Value, NodeCapacity Capacity = NodeCapacity::standard()>
-class BPlusTree {
-public:
-    class Root;            // top node, height, number of entries; copies freely
-    class StoredRoot;      // its form inside an object: get(), assign(tx, root); zero-filled is empty (BPT-7)
-    class Cursor;          // one position in one transaction
-    class Node;            // one node, for tests (BPT-18): its keys, separators and links
-
-    using Given = typename KeyPolicy::given;     // the key a caller gives
-    using View  = typename KeyPolicy::view;      // the key a cursor gives back
-
-    static Root empty() noexcept;
-
-    // Reads: Transaction is S::published or S::transaction. A cursor refers to
-    // its transaction; begin and lower_bound do not compile for a temporary one.
-    template<class Transaction> static std::optional<Value> find(const Transaction&, const Root&, const Given&);
-    template<class Transaction> static Cursor begin(const Transaction&, const Root&);
-    template<class Transaction> static Cursor lower_bound(const Transaction&, const Root&, const Given&);
-    template<class Transaction, class Visit> static void for_each(const Transaction&, const Root&, Visit&&);
-    static EntryCount size(const Root&) noexcept;
-
-    // Changes: only in the open transaction. Each returns the new root.
-    static Inserted insert_or_assign(typename S::transaction&, const Root&, const Given&, const Value&);
-    static Erased   erase(typename S::transaction&, const Root&, const Given&);
-
-    // For tests (BPT-18). visit(Node, Height level), parents first.
-    template<class Transaction, class Visit> static void for_each_node(const Transaction&, const Root&, Visit&&);
-    template<class Transaction> static std::vector<Node> path_to(const Transaction&, const Root&, const Given&);
-};
-
-class Root {                                                      // BPT-6
-public:
-    bool is_empty() const noexcept;
-    Height height() const noexcept;
-    EntryCount size() const noexcept;
-    friend bool operator==(const Root&, const Root&) noexcept;
-};
-
-enum class Insertion { inserted, assigned };
-enum class Erasure   { erased, absent };
-struct Inserted { Root root; Insertion insertion; };
-struct Erased   { Root root; Erasure erasure; };
-
-class Cursor {
-public:
-    bool at_end() const noexcept;
-    View key() const;        // refused at the end (BPT-16)
-    Value value() const;     // plain data by copy; a reference in its runtime form
-    void next();             // refused at the end
-};
-
-enum class CursorFault { at_end };
-class InvalidCursor : public std::logic_error {
-public:
-    CursorFault fault() const noexcept;
-};
-```
-
-A key policy supplies:
-
-```cpp
-struct KeyPolicy {
-    using given  = /* the key a caller gives */;
-    using stored = /* the fixed-size form a node holds; plain data */;
-    using view   = /* the key a cursor gives back */;
-
-    static constexpr store::ObjectType leaf_type   = /* the type of this tree's leaves */;
-    static constexpr store::ObjectType branch_type = /* and of its branches (BPT-8) */;
-
-    template<class Transaction>
-    static std::strong_ordering order(const Transaction&, const given&, const stored&);
-    static stored keep(typename S::transaction&, const given&);      // called only on insertion
-    template<class Transaction>
-    static view view_of(const Transaction&, const stored&);
-};
-```
-
-The two supplied policies are `FixedKeys<Key, Compare = std::less<Key>>` and
-`ByteKeys<Inline = InlineBytes::standard()>`:
-
-```cpp
-class InlineBytes {     // the leading bytes of a key a node holds (BPT-26); a template argument
-public:
-    static constexpr InlineBytes standard() noexcept;       // 32
-    static constexpr InlineBytes of(base::ByteCount);       // a nonzero multiple of eight
-};
-```
-
-Damaged contents are refused with `base::Damaged` and one of its reasons:
-
-| Reason | What the tree found |
-| --- | --- |
-| `inconsistent` | A stored key whose length and key object disagree; a key object of another length; a key object that does not start with the node's inline bytes; a stored root whose parts disagree |
-| `unknown_kind` | A reference that does not lead to a key object |
-| `invalid_value` | A node with an impossible count |
-
-The model test of BPT-60 is a header among this repository's tests:
-
-```cpp
-namespace gyldan::bplus_tree::model_test {
-
-// What the test asks of a world: `World::store`, a store::CopyingStore, and a
-// way to open, publish, abandon and hold a transaction on it, as the plain
-// store of gyldan-store offers one: begin(), publish(transaction&&),
-// abandon(transaction&&) and latest().
-template<class World> concept TreeWorld = /* ... */;
-
-template<TreeWorld World> class TreeAgainstModel;     // a typed test suite over worlds (TEST-2)
-
-}
-```
-
-## Tests required
-
-All on the plain store and the test store.
-
-- Against `std::map`, for long random sequences of insert, replace and erase,
-  with tiny nodes, checking every published transaction still reads what it
-  held. The same test at the default node size, and for byte-string keys at
-  the default inline size as well as a small one. This is the model test of
-  BPT-60: it is written over a world, and is run here in a world for each of
-  the two stores.
-- BPT-61: the model test builds in a world whose store offers the store's
-  definition and the four calls, and nothing more.
-- BPT-4, on the test store, which refuses a read as a type the object is not:
-  in a tree of three levels and more, every child and every top node is read
-  as what it is, through finds, scans, inserts and erases.
-- BPT-9: a stored root and a node that hold known numbers have them in their
-  bytes most significant first.
-- The shape, after every transaction, through the walk of BPT-18: keys within
-  their separators, all leaves at one depth, the leaf links in key order and
-  ending, and the root's count equal to the entries held. For byte-string
-  keys also: short keys whole in the node, long keys in key objects.
-- Splits and merges at every height, and erasing down to empty and building
-  up again.
-- Scans from every position after erasures, including across leaves that
-  were emptied.
-- An empty tree: find gives none; the first-entry cursor and a cursor at or
-  after any key are at the end; BPT-16 is refused. In a tree with entries, a
-  scan from past the last key is at the end.
-- Runs of strictly ascending and of strictly descending inserts, across
-  several transactions.
-- Byte-string keys from empty to several thousand bytes, many sharing long
-  prefixes.
-- The order of byte-string keys at its edges: the empty key; a key and the
-  longer keys it is a prefix of; keys at, and either side of, the inline
-  size; bytes of 0x80 and above; embedded zero bytes; and long keys that
-  share thousands of leading bytes before they differ or end.
-- The fixed-size policy with a typed-number key, and with a descending
-  comparison, including BPT-19.
-- A tree whose value is a reference to a copied object, and one whose value
-  is a reference to a fixed object: each is read back equal to what was set,
-  in every published transaction, a null reference included.
-- Cost, using the test store's counts: BPT-30 and BPT-31 hold exactly.
-- BPT-34 and BPT-35, using the test store's counts: a key object is written
-  only for a long key, once; it is read only on a tie; replacing a value
-  writes none.
-- BPT-36, using the test store's counts: after a leaf's first change in a
-  transaction, replacing values in it copies nothing and creates nothing.
-- The open transaction finds and scans its own changes at once, including
-  long keys whose bytes it has just written, and no published transaction
-  sees them.
-- An abandoned transaction's inserts and erases, and the key objects of its
-  long keys, are seen by no one, and the next transaction changes the tree as
-  published.
-- A tree kept in a stored root inside an owner object, across several
-  transactions; the owner is created with its stored root left zero-filled
-  (BPT-7).
-- A failed creation at each point of an insert and an erase leaves the tree
-  as it was. A key longer than the largest size the test store was given is
-  refused with the store's `too_large` and leaves the tree as it was
-  (BPT-42).
-- Every case of BPT-50 to BPT-52 is refused with its reason.
-- The compile-time refusals of BPT-17, BPT-26, BPT-41 and BPT-43.
-- BPT-33: the same operations twice give the same calls.
-
-## Out of scope
-
-- Encoding values into byte-string keys:
-  [gyldan-key-encoding](../../gyldan-key-encoding/dev-docs/REQUIREMENTS.md).
-- Deciding what an index holds.
-- Sharing a tree between two tiers or two databases.
-
-## Settled choices
-
-Choices that need no further decision.
-
-- **A leaf links forwards only.** A scan in descending order uses descending
-  keys.
-
-## Open decisions
-
-1. **What happens to an underfull leaf** (BPT-15): merge with a neighbour,
-   borrow from one, or leave it and skip empty leaves in scans. The answer
-   also settles the fewest children a branch can have (BPT-51) and whether an
-   emptied tree keeps a node (BPT-52).
+The tree does not encode model values, execute queries, own publication or
+implement OS storage/reclamation. UUID-to-model-object interning is separately
+[deferred](../../dev-docs/UUID_INTERNING_FUTURE.md), not part of this build.
+Forward leaf links remain the selected scan mechanism. Merge-only relaxed
+occupancy and canonical empty roots settle the former underfull-node question.
+No remaining 32-byte-prefix decision is needed.
