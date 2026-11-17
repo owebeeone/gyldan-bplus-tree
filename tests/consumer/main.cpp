@@ -1,10 +1,12 @@
 #include <gyldan/bplus_tree/intern_pool.h>
 #include <gyldan/bplus_tree/testing/shared_binding.h>
 bool other_translation_unit();
+
 int main() {
     using B = gyldan::bplus_tree::testing::SharedBinding;
     using Pool = gyldan::bplus_tree::InternPool<B>;
-    using Tree = gyldan::bplus_tree::BPlusTree<B, gyldan::bplus_tree::AdoptedByteKeys<B>, std::uint64_t>;
+    using Tree =
+        gyldan::bplus_tree::BPlusTree<B, gyldan::bplus_tree::AdoptedByteKeys<B>, std::uint64_t>;
     B::Store store;
     B::State state;
     auto tx = store.begin();

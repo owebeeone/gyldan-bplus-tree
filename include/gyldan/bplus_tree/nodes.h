@@ -4,7 +4,7 @@
 namespace gyldan::bplus_tree::detail {
 // No changing field lives in this descriptor. Every slot position has a unique
 // preassigned ID, represented compactly by base + checked offset.
-template<class S> struct Node {
+template <class S> struct Node {
     static constexpr auto store_type = store::ObjectType::named("bptnode");
     Word policy{};
     Word level{};
@@ -15,4 +15,4 @@ template<class S> struct Node {
     Word first{};
     typename S::template stored_fixed_ref<std::byte> domain;
 };
-}
+} // namespace gyldan::bplus_tree::detail
