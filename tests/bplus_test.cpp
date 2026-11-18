@@ -28,7 +28,15 @@ struct SharedWorld {
     using Store = Binding::Store;
 };
 
-using Worlds = ::testing::Types<PlainWorld, CheckedWorld, SharedWorld>;
+struct BufferedWorld {
+    using Store = gs::TestStore;
+    using Map = gyldan::radix_map::LookAsideMap<
+        Store, bt::SlotId, Store::fixed_ref<std::byte>, gyldan::radix_map::Width16, 48>;
+    using Directory = bt::RadixDirectory<Store, Map>;
+    using Binding = bt::RadixBinding<Store, Directory>;
+};
+
+using Worlds = ::testing::Types<PlainWorld, CheckedWorld, SharedWorld, BufferedWorld>;
 
 namespace gyldan::bplus_tree::testing {
 INSTANTIATE_TYPED_TEST_SUITE_P(AllBindings, OrderedModel, Worlds);

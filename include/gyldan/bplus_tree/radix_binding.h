@@ -1,10 +1,14 @@
 #pragma once
 #include <gyldan/bplus_tree/binding.h>
 #include <gyldan/radix_map/radix_map.h>
+#include <gyldan/radix_map/look_aside_map.h>
 
 namespace gyldan::bplus_tree {
-template <class S> struct RadixDirectory {
-    using Map = radix_map::RadixMap<S, SlotId, typename S::template fixed_ref<std::byte>>;
+template <class S, class DirectoryMap = radix_map::RadixMap<
+                       S, SlotId, typename S::template fixed_ref<std::byte>,
+                       radix_map::Width64>>
+struct RadixDirectory {
+    using Map = DirectoryMap;
     using Root = typename Map::Root;
     using Batch = typename Map::Batch;
 
@@ -13,9 +17,10 @@ template <class S> struct RadixDirectory {
     }
 };
 
-template <class S> class RadixBinding : public SlotBinding<S, RadixDirectory<S>> {
-    using Base = SlotBinding<S, RadixDirectory<S>>;
-    using Map = typename RadixDirectory<S>::Map;
+template <class S, class Directory = RadixDirectory<S>>
+class RadixBinding : public SlotBinding<S, Directory> {
+    using Base = SlotBinding<S, Directory>;
+    using Map = typename Directory::Map;
 
   public:
     // Persist the directory root and reservation cursor alongside the owner's
