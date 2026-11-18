@@ -483,6 +483,37 @@ TEST(Damage, MalformedKeysNodesCountsAndMissingFields) {
     }
 }
 
+TEST(Damage, InspectionRejectsEmptyDescendantBranch) {
+    using S = gs::TestStore;
+    using B = bt::RadixBinding<S>;
+    using Tree = bt::BPlusTree<B, bt::FixedKeys<B, std::uint64_t>, std::uint64_t, SmallCapacity>;
+    S store;
+    B::State state;
+    auto tx = store.begin();
+    B::Writer writer(tx, state);
+    Tree::Root root;
+    const auto owner = bt::TreeId::of(1);
+    const auto read = writer.tree(owner);
+
+    Tree::for_each_node(read, root, [](const auto &) { ADD_FAILURE() << "Visited an empty tree"; });
+    for (std::uint64_t key = 0; key < 10; ++key) {
+        Tree::insert_or_assign(writer, owner, root, key, key);
+    }
+    const auto visit = [](const auto &) {};
+    ASSERT_NO_THROW(Tree::for_each_node(read, root, visit));
+
+    const auto path = Tree::path_to(read, root, 0);
+    ASSERT_GE(path.size(), 3U);
+    const auto &branch = path[1];
+    ASSERT_GT(branch.level(), bt::Height::of(0));
+    ASSERT_GT(branch.count(), bt::EntryCount::of(0));
+    B::Mutation mutation(writer);
+    mutation.set(branch.first_slot(), B::capture(tx, bt::detail::Word(std::uint64_t{0})));
+    std::move(mutation).commit();
+
+    EXPECT_THROW(Tree::for_each_node(read, root, visit), gb::Damaged);
+}
+
 struct LifetimeObject {
     static inline std::uint64_t created = 0;
     static inline std::uint64_t destroyed = 0;
