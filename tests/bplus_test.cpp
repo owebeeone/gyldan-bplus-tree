@@ -679,6 +679,39 @@ template <class Tree, class Context>
 concept BorrowsTemporary =
     requires(const typename Tree::Root &root) { Tree::begin(std::declval<Context>(), root); };
 
+template <class Tree, class Context>
+concept AcceptsPathContext =
+    requires(const typename Tree::Root &root, const typename Tree::Probe &probe) {
+        Tree::path_to(std::declval<Context>(), root, probe);
+    };
+
+TEST(Contracts, InspectionPathsRequireNamedContexts) {
+    using S = gs::TestStore;
+    using B = bt::RadixBinding<S>;
+    using Tree = bt::BPlusTree<B, bt::FixedKeys<B, std::uint64_t>, std::uint64_t, SmallCapacity>;
+    using Context = B::Writer::View;
+    static_assert(!AcceptsPathContext<Tree, Context>);
+    static_assert(!AcceptsPathContext<Tree, const Context>);
+    static_assert(AcceptsPathContext<Tree, Context &>);
+    static_assert(AcceptsPathContext<Tree, const Context &>);
+
+    S store;
+    B::State state;
+    auto tx = store.begin();
+    B::Writer writer(tx, state);
+    Tree::Root root;
+    const auto owner = bt::TreeId::of(1);
+    for (std::uint64_t key = 0; key < 10; ++key) {
+        Tree::insert_or_assign(writer, owner, root, key, key);
+    }
+    const auto read = writer.tree(owner);
+    const auto path = Tree::path_to(read, root, 0);
+    ASSERT_EQ(path.size(), gb::NumberAccess::raw(root.height()));
+    ASSERT_GT(path.size(), 1U);
+    EXPECT_GT(gb::NumberAccess::raw(path.front().count()), 0U);
+    EXPECT_EQ(path.back().key(bt::SlotPosition::of(0)), 0U);
+}
+
 TEST(Contracts, TemporaryContextsAndTruncatedLeafChains) {
     using S = gs::TestStore;
     using B = bt::RadixBinding<S>;

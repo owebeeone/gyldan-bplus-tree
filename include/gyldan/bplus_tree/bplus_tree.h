@@ -692,6 +692,11 @@ class BPlusTree {
         return result;
     }
 
+    template <class Context>
+    static auto path_to(Context &&, const Root &, const Probe &)
+        requires(!std::is_lvalue_reference_v<Context>)
+    = delete;
+
   private:
     template <class PrepareKey>
     static Inserted prepare_with(Mutation &operation, TreeId owner, const Root &root,
