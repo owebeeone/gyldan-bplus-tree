@@ -5,8 +5,7 @@
 
 namespace gyldan::bplus_tree {
 template <class S, class DirectoryMap = radix_map::RadixMap<
-                       S, SlotId, typename S::template fixed_ref<std::byte>,
-                       radix_map::Width64>>
+                       S, SlotId, typename S::template fixed_ref<std::byte>, radix_map::Width64>>
 struct RadixDirectory {
     using Map = DirectoryMap;
     using Root = typename Map::Root;

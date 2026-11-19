@@ -30,8 +30,8 @@ struct SharedWorld {
 
 struct BufferedWorld {
     using Store = gs::TestStore;
-    using Map = gyldan::radix_map::LookAsideMap<
-        Store, bt::SlotId, Store::fixed_ref<std::byte>, gyldan::radix_map::Width16, 48>;
+    using Map = gyldan::radix_map::LookAsideMap<Store, bt::SlotId, Store::fixed_ref<std::byte>,
+                                                gyldan::radix_map::Width16, 48>;
     using Directory = bt::RadixDirectory<Store, Map>;
     using Binding = bt::RadixBinding<Store, Directory>;
 };
