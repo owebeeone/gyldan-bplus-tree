@@ -4,9 +4,19 @@
 #include <gyldan/radix_map/look_aside_map.h>
 
 namespace gyldan::bplus_tree {
+namespace detail {
+template <class Map> struct DirectoryFinger {};
+
+template <class Map>
+    requires requires { typename Map::Finger; }
+struct DirectoryFinger<Map> {
+    using Finger = typename Map::Finger;
+};
+} // namespace detail
+
 template <class S, class DirectoryMap = radix_map::RadixMap<
                        S, SlotId, typename S::template fixed_ref<std::byte>, radix_map::Width64>>
-struct RadixDirectory {
+struct RadixDirectory : detail::DirectoryFinger<DirectoryMap> {
     using Map = DirectoryMap;
     using Root = typename Map::Root;
     using Batch = typename Map::Batch;

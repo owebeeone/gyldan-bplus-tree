@@ -64,6 +64,27 @@ template <class Read> auto checked_target(Read &&read) {
         throw;
     }
 }
+
+// Finds through the directory, through its Finger when it offers one. A finger remembers
+// nodes, so keep a lookup only while the directory root and its nodes stay unchanged, as for
+// one Mutation.
+template <class Directory> class DirectoryLookup {
+  public:
+    template <class View, class Root> auto find(const View &view, const Root &root, SlotId id) {
+        return Directory::find(view, root, id);
+    }
+};
+
+template <class Directory>
+    requires requires { typename Directory::Finger; }
+class DirectoryLookup<Directory> {
+    typename Directory::Finger finger_{};
+
+  public:
+    template <class View, class Root> auto find(const View &view, const Root &root, SlotId id) {
+        return finger_.find(view, root, id);
+    }
+};
 } // namespace gyldan::bplus_tree::detail
 
 namespace gyldan::store {
@@ -248,6 +269,9 @@ template <class S, class Directory> class SlotBinding {
         Writer *writer_;
         typename Directory::Batch batch_;
         std::map<SlotId, Ref> pending_;
+        // The batch changes no stored directory node before commit, so lookups made during
+        // preparation may remember the nodes they reach.
+        mutable detail::DirectoryLookup<Directory> lookup_;
         std::map<TreeId, std::uint64_t *> touched_;
         std::uint64_t next_;
         Ref marker_;
@@ -347,7 +371,7 @@ template <class S, class Directory> class SlotBinding {
             if (at != pending_.end()) {
                 return at->second;
             }
-            return Directory::find(storage(), writer_->state_->directory, id).value_or(Ref{});
+            return lookup_.find(storage(), writer_->state_->directory, id).value_or(Ref{});
         }
 
         void set(SlotId id, Ref value) {
