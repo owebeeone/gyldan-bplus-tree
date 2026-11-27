@@ -27,8 +27,8 @@ class SlotId : public base::TypedNumber<SlotId, std::uint64_t> {
 };
 
 struct StandardCapacity {
-    static constexpr auto leaf = EntryCount::of(64);
-    static constexpr auto branch = EntryCount::of(64);
+    static constexpr auto leaf = EntryCount::of(8);
+    static constexpr auto branch = EntryCount::of(8);
 };
 enum class TreeFault {
     at_end,

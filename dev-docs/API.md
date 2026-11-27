@@ -39,7 +39,7 @@ captured without conversion. Runtime fixed/copied references are persisted
 through their provider's stored codecs and returned as runtime references.
 A present zero/null is distinct from an absent field or entry.
 
-`StandardCapacity::leaf` and `::branch` are typed EntryCount constants of 64.
+`StandardCapacity::leaf` and `::branch` are typed EntryCount constants of eight.
 Custom capacity types have the same shape; minima are two leaf entries and three
 branch children. The engine is one template for every key policy and binding.
 

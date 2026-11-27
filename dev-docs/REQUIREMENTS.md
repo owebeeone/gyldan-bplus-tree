@@ -111,7 +111,7 @@ Query, engine, object-table, generations and OS components are not core imports.
 - **BPT-42.** A key must fit one allocator object, including its metadata and
   alignment. Propagate the allocator's named too_large without visible changes;
   impose no independent arbitrary key-length limit.
-- **BPT-43.** Defaults remain 64 leaf entries and 64 branch children.
+- **BPT-43.** Defaults are eight leaf entries and eight branch children.
   Reject leaf capacity below two or branch capacity below three at compile time.
 - **BPT-50.** Reject null/missing/malformed key targets, wrong kind, length or
   extent with shared named damage errors before unsafe byte access.
