@@ -30,13 +30,26 @@ struct StandardCapacity {
     static constexpr auto leaf = EntryCount::of(8);
     static constexpr auto branch = EntryCount::of(8);
 };
+
+struct NodeOptions {
+    static constexpr auto max_node_size = (std::numeric_limits<std::uint64_t>::max() - 4) / 2;
+    std::uint64_t node_size = 8;
+
+    constexpr bool valid() const noexcept {
+        return node_size >= 2 && node_size <= max_node_size;
+    }
+};
+
+struct RuntimeCapacity {};
+
 enum class TreeFault {
     at_end,
     invalidated,
     foreign_domain,
     exhausted,
     failed_operation,
-    interleaved_operation
+    interleaved_operation,
+    invalid_capacity
 };
 
 class InvalidTreeUse : public std::logic_error {

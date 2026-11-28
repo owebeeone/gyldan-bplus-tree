@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <random>
 #include <string>
 #include <gyldan/bplus_tree/intern_pool.h>
 #include <gyldan/bplus_tree/radix_binding.h>
@@ -185,6 +186,116 @@ struct SmallCapacity {
     static constexpr auto leaf = bt::EntryCount::of(2);
     static constexpr auto branch = bt::EntryCount::of(3);
 };
+
+class RuntimeNodeSize : public ::testing::TestWithParam<std::uint64_t> {};
+
+TEST_P(RuntimeNodeSize, DescendingSplitsSnapshotAndErase) {
+    using Store = gs::TestStore;
+    using Binding = bt::RadixBinding<Store>;
+    using Tree = bt::BPlusTree<Binding, bt::FixedKeys<Binding, std::uint64_t>, std::uint64_t,
+                               bt::RuntimeCapacity>;
+    const auto size = GetParam();
+    const bt::NodeOptions options{.node_size = size};
+    const auto owner = bt::TreeId::of(1);
+    const auto count = std::max(std::uint64_t{160}, size + 4);
+    Store store;
+    Binding::State state;
+    auto root = Tree::empty();
+    auto insert = store.begin();
+    {
+        Binding::Writer writer(insert, state, options);
+        for (auto key = count; key > 0; --key) {
+            EXPECT_EQ(Tree::insert_or_assign(writer, owner, root, key, key * 2),
+                      bt::Insertion::inserted);
+        }
+        EXPECT_LT(gb::NumberAccess::raw(root.height()), 16U);
+        EXPECT_GT(gb::NumberAccess::raw(root.height()), 1U);
+        const auto read = writer.tree(owner);
+        Tree::for_each_node(read, root, [&](const auto &node) {
+            const auto entries = gb::NumberAccess::raw(node.count());
+            if (gb::NumberAccess::raw(node.level()) == 0) {
+                EXPECT_LE(entries, size);
+            } else {
+                EXPECT_GE(entries, 2U);
+                EXPECT_LE(entries, size + 1);
+            }
+        });
+    }
+    const auto published = store.publish(std::move(insert));
+    const auto original = root;
+    const Binding::Reader<Store::published> snapshot(published, state, owner, options);
+    const Binding::Reader<Store::published> mismatched(
+        published, state, owner, bt::NodeOptions{.node_size = size + 1});
+    EXPECT_THROW(Tree::find(mismatched, root, 1), gb::Damaged);
+
+    auto erase = store.begin();
+    auto working_state = state;
+    {
+        Binding::Writer writer(erase, working_state, options);
+        std::vector<std::uint64_t> keys;
+        for (std::uint64_t key = 1; key <= count; ++key) {
+            keys.push_back(key);
+        }
+        std::mt19937_64 random(17);
+        std::shuffle(keys.begin(), keys.end(), random);
+        for (const auto key : keys) {
+            EXPECT_EQ(Tree::erase(writer, owner, root, key), bt::Erasure::erased);
+        }
+        EXPECT_TRUE(root.is_empty());
+    }
+    store.abandon(std::move(erase));
+
+    auto cursor = Tree::begin(snapshot, original);
+    for (std::uint64_t key = 1; key <= count; ++key) {
+        ASSERT_FALSE(cursor.at_end());
+        EXPECT_EQ(cursor.key(), key);
+        EXPECT_EQ(cursor.value(), key * 2);
+        cursor.next();
+    }
+    EXPECT_TRUE(cursor.at_end());
+}
+
+INSTANTIATE_TEST_SUITE_P(ArbitraryCapacities, RuntimeNodeSize,
+                         ::testing::Values(2, 5, 33, 732));
+
+TEST(RuntimeNodeOptions, RejectsUnrepresentableCapacities) {
+    using Store = gs::TestStore;
+    using Binding = bt::RadixBinding<Store>;
+    Store store;
+    Binding::State state;
+    auto tx = store.begin();
+    for (const auto size : {std::uint64_t{1}, bt::NodeOptions::max_node_size + 1}) {
+        try {
+            const Binding::Writer writer(tx, state, bt::NodeOptions{.node_size = size});
+            FAIL() << "Accepted an invalid capacity";
+        } catch (const bt::InvalidTreeUse &error) {
+            EXPECT_EQ(error.fault(), bt::TreeFault::invalid_capacity);
+        }
+    }
+}
+
+TEST(RuntimeNodeOptions, InternPoolUsesTheMutationCapacity) {
+    using Store = gs::TestStore;
+    using Binding = bt::RadixBinding<Store>;
+    using Pool = bt::InternPool<Binding, bt::RuntimeCapacity>;
+    Store store;
+    Binding::State state;
+    auto tx = store.begin();
+    Binding::Writer writer(tx, state, bt::NodeOptions{.node_size = 5});
+    const auto owner = bt::TreeId::of(1);
+    auto root = Pool::Tree::empty();
+    for (std::uint64_t i = 20; i > 0; --i) {
+        const auto key = std::to_string(i);
+        Pool::intern(writer, owner, root, bytes(key));
+    }
+    const auto read = writer.tree(owner);
+    const auto saved = Pool::Tree::find(read, root, bytes("10"));
+    const auto original = root;
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(Pool::intern(writer, owner, root, bytes("10")).reference(read), *saved);
+    EXPECT_EQ(root, original);
+    EXPECT_GT(gb::NumberAccess::raw(root.height()), 1U);
+}
 
 struct NonDefault {
     std::uint64_t word;
