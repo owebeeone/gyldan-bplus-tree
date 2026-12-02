@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <map>
 #include <random>
 #include <string>
 #include <gyldan/bplus_tree/intern_pool.h>
@@ -50,6 +51,58 @@ static bt::KeyView bytes(const std::string &text) {
 template <class W> class ByteModel : public ::testing::Test {};
 
 TYPED_TEST_SUITE(ByteModel, Worlds);
+
+TYPED_TEST(ByteModel, SortedWritesCrossLeavesAndAssignExistingKeys) {
+    using B = typename TypeParam::Binding;
+    using Tree = bt::BPlusTree<B, bt::DirectByteKeys<B>, std::uint64_t>;
+    typename TypeParam::Store store;
+    typename B::State state;
+    auto tx = store.begin();
+    typename B::Writer writer(tx, state);
+    auto root = Tree::empty();
+    const auto owner = bt::TreeId::of(1);
+    std::map<std::string, std::uint64_t> expected;
+    for (std::uint64_t i = 100; i <= 200; i += 10) {
+        const auto key = std::to_string(i);
+        Tree::insert_or_assign(writer, owner, root, bytes(key), i);
+        expected.emplace(key, i);
+    }
+    // The first split chose 150 as its fence. Deleting that key leaves the
+    // right leaf above minimum occupancy, with 160 as its first live key.
+    EXPECT_EQ(Tree::erase(writer, owner, root, bytes("150")), bt::Erasure::erased);
+    expected.erase("150");
+    const auto read = writer.tree(owner);
+    auto prior = Tree::begin(read, root);
+    Tree::insert_sorted(writer, owner, root, {});
+    EXPECT_EQ(prior.value(), 100U);
+
+    std::vector<std::pair<std::string, std::uint64_t>> rows{
+        {"145", 145}, {"150", 150}, {"155", 155}, {"160", 1600},
+        {"165", 165}, {"165", 1650}, {"168", 168}, {"185", 185},
+    };
+    for (std::uint64_t i = 201; i < 280; ++i) {
+        rows.emplace_back(std::to_string(i), i);
+    }
+    std::vector<std::pair<bt::KeyView, std::uint64_t>> entries;
+    for (const auto &[key, value] : rows) {
+        entries.emplace_back(bytes(key), value);
+        expected.insert_or_assign(key, value);
+    }
+    Tree::insert_sorted(writer, owner, root, entries);
+    EXPECT_THROW(prior.value(), bt::InvalidTreeUse);
+    EXPECT_EQ(gb::NumberAccess::raw(root.size()), expected.size());
+    EXPECT_GT(gb::NumberAccess::raw(root.height()), 2U);
+
+    auto cursor = Tree::begin(read, root);
+    for (const auto &[key, value] : expected) {
+        ASSERT_FALSE(cursor.at_end());
+        EXPECT_TRUE(std::ranges::equal(cursor.key(), bytes(key)));
+        EXPECT_EQ(cursor.value(), value);
+        EXPECT_EQ(Tree::find(read, root, bytes(key)), value);
+        cursor.next();
+    }
+    EXPECT_TRUE(cursor.at_end());
+}
 
 TYPED_TEST(ByteModel, InternedKeysJointInsertionBorrowingAndAbandonment) {
     using B = typename TypeParam::Binding;
@@ -780,6 +833,57 @@ TEST(Limits, OversizedKeyAndFailedSessionRefuseWithoutInstalling) {
     B::Mutation operation(writer);
     EXPECT_THROW(Pool::prepare(operation, owner, pool, bytes(oversized)), gs::AllocationRefused);
     EXPECT_THROW(std::move(operation).commit(), bt::InvalidTreeUse);
+}
+
+TEST(Failures, LateSortedWriteRefusalPreservesRootAndCursor) {
+    using S = gs::TestStore;
+    using B = bt::RadixBinding<S>;
+    using Tree = bt::BPlusTree<B, bt::DirectByteKeys<B>, std::uint64_t>;
+    S store(
+        gs::AllocationLimits::bounded(gb::ByteCount::bytes(4096), gb::ByteCount::mebibytes(16)));
+    B::State state;
+    auto tx = store.begin();
+    B::Writer writer(tx, state);
+    const auto owner = bt::TreeId::of(1);
+    auto root = Tree::empty();
+    Tree::insert_or_assign(writer, owner, root, bytes("100"), 100);
+    const auto original = root;
+    const auto saved_next = state.next;
+    const auto saved_directory = state.directory;
+    const auto read = writer.tree(owner);
+    auto cursor = Tree::begin(read, root);
+
+    std::vector<std::string> keys;
+    for (std::uint64_t i = 200; i < 226; ++i) {
+        keys.push_back(std::to_string(i));
+    }
+    const std::string oversized(4096, 'z');
+    std::vector<std::pair<bt::KeyView, std::uint64_t>> entries;
+    for (const auto &key : keys) {
+        entries.emplace_back(bytes(key), 1);
+    }
+    entries.emplace_back(bytes(oversized), 2);
+    try {
+        Tree::insert_sorted(writer, owner, root, entries);
+        FAIL() << "Accepted an oversized final key";
+    } catch (const gs::AllocationRefused &error) {
+        EXPECT_EQ(error.fault(), gs::AllocationFault::too_large);
+    }
+    EXPECT_EQ(root, original);
+    EXPECT_EQ(state.next, saved_next);
+    EXPECT_EQ(state.directory, saved_directory);
+    EXPECT_EQ(cursor.value(), 100U);
+    for (const auto &key : keys) {
+        EXPECT_FALSE(Tree::find(read, root, bytes(key)));
+    }
+
+    entries.pop_back();
+    Tree::insert_sorted(writer, owner, root, entries);
+    EXPECT_THROW(cursor.value(), bt::InvalidTreeUse);
+    EXPECT_EQ(gb::NumberAccess::raw(root.size()), keys.size() + 1);
+    for (const auto &key : keys) {
+        EXPECT_EQ(Tree::find(read, root, bytes(key)), 1U);
+    }
 }
 
 template <class Capacity> static void shape_case() {
