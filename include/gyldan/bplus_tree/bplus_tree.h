@@ -391,25 +391,8 @@ class BPlusTree {
         Ref fence;
     };
 
-    static Split insert_node(Mutation &operation, TreeId owner, NodeRef at, std::uint64_t level,
-                             const Probe &probe, Ref key, Ref value) {
-        auto node = image(operation, at, owner, level);
-        if (level == 0) {
-            const auto index =
-                lower(operation, *node.descriptor, node.entries.size(), probe, false);
-            node.entries.insert(node.entries.begin() + static_cast<std::ptrdiff_t>(index),
-                                Entry{key, value});
-        } else {
-            const auto index = lower(operation, *node.descriptor, node.fences.size(), probe, true);
-            const auto child =
-                insert_node(operation, owner, node.children[index], level - 1, probe, key, value);
-            if (!child.right.is_null()) {
-                node.children.insert(node.children.begin() + static_cast<std::ptrdiff_t>(index + 1),
-                                     child.right);
-                node.fences.insert(node.fences.begin() + static_cast<std::ptrdiff_t>(index),
-                                   child.fence);
-            }
-        }
+    static Split finish_insert(Mutation &operation, TreeId owner, Image &node) {
+        const auto level = node.descriptor->level.value();
         if (node.count() <= capacity(*node.descriptor)) {
             write(operation, node);
             return {node.ref, {}, {}};
@@ -775,10 +758,11 @@ class BPlusTree {
             Scope scoped(operation, owner);
             validate(scoped, root);
             Image leaf{{}, nullptr};
+            detail::Buffer<PathEntry> ancestors;
+            std::size_t index = 0;
             if (!root.is_empty()) {
-                static_cast<void>(path(operation, owner, root, probe, leaf));
-                const auto index =
-                    lower(operation, *leaf.descriptor, leaf.entries.size(), probe, false);
+                ancestors = path(operation, owner, root, probe, leaf);
+                index = lower(operation, *leaf.descriptor, leaf.entries.size(), probe, false);
                 if (index < leaf.entries.size() &&
                     KeyPolicy::order(operation, probe, leaf.entries[index].key) == 0) {
                     leaf.entries[index].value = B::capture(operation.storage(), value);
@@ -797,9 +781,21 @@ class BPlusTree {
                 write(operation, first);
                 return {Root(first.ref, Height::of(1), EntryCount::of(1)), Insertion::inserted};
             }
-            const auto split =
-                insert_node(operation, owner, root.top_, base::NumberAccess::raw(root.height_) - 1,
-                            probe, key, held_value);
+            leaf.entries.insert(leaf.entries.begin() + static_cast<std::ptrdiff_t>(index),
+                                Entry{key, held_value});
+            auto split = finish_insert(operation, owner, leaf);
+            for (auto step = ancestors.rbegin(); step != ancestors.rend(); ++step) {
+                auto &node = step->node;
+                if (!split.right.is_null()) {
+                    node.children.insert(node.children.begin() +
+                                             static_cast<std::ptrdiff_t>(step->child + 1),
+                                         split.right);
+                    node.fences.insert(node.fences.begin() +
+                                           static_cast<std::ptrdiff_t>(step->child),
+                                       split.fence);
+                }
+                split = finish_insert(operation, owner, node);
+            }
             if (split.right.is_null()) {
                 return {Root(root.top_, root.height_, EntryCount::of(count)), Insertion::inserted};
             }
