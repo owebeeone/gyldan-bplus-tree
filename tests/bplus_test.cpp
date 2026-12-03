@@ -1016,3 +1016,77 @@ TEST(Determinism, SameOperationsProduceIdenticalProviderImagesAndCalls) {
     const auto first = run(), second = run();
     EXPECT_EQ(first, second);
 }
+
+TEST(SortedBatch, AdoptedAndFixedKeysMatchSequentialAcrossMultiTreeMutation) {
+    using S = gs::PlainStore;
+    using B = bt::RadixBinding<S>;
+    using Pool = bt::InternPool<B, SmallCapacity>;
+    using Forward = bt::BPlusTree<B, bt::AdoptedByteKeys<B>, std::uint64_t, SmallCapacity>;
+    using Reverse = bt::BPlusTree<B, bt::FixedKeys<B, std::uint64_t>, typename B::Ref, SmallCapacity>;
+
+    S store;
+    B::State state;
+    auto tx = store.begin();
+    B::Writer writer(tx, state);
+    const auto fwd_id = bt::TreeId::of(1);
+    const auto rev_id = bt::TreeId::of(2);
+    auto fwd_root = Forward::empty();
+    auto rev_root = Reverse::empty();
+
+    // Seed a few existing entries first so the batch exercises non-empty trees, interleaving,
+    // overwrites, and multiple leaf splits.
+    std::vector<std::pair<std::string, std::uint64_t>> expected;
+    for (std::uint64_t i = 0; i < 12; ++i) {
+        const auto text = "key-" + std::to_string(1000 + i * 10);
+        B::Mutation op(writer);
+        const auto canon = Pool::prepare_unpooled(op, bytes(text));
+        const auto fwd = Forward::prepare_insert(op, fwd_id, fwd_root, canon, i + 1);
+        const auto rev = Reverse::prepare_insert(op, rev_id, rev_root, i + 1, canon.reference(op));
+        std::move(op).commit();
+        fwd_root = fwd.root;
+        rev_root = rev.root;
+        expected.emplace_back(text, i + 1);
+    }
+
+    // Batch-insert 120 new entries in one Mutation (forward sorted by bytes, reverse by ID).
+    std::vector<std::pair<std::string, std::uint64_t>> batch_data;
+    for (std::uint64_t i = 0; i < 120; ++i) {
+        // Interleave keys between existing seeded entries and past the right edge.
+        const auto key_num = 1005 + i * 2;
+        const auto text = "key-" + std::to_string(key_num);
+        const auto id = 13 + i;
+        batch_data.emplace_back(text, id);
+        expected.emplace_back(text, id);
+    }
+    {
+        B::Mutation op(writer);
+        std::vector<std::pair<bt::CanonicalKey<B>, std::uint64_t>> fwd_entries;
+        std::vector<std::pair<std::uint64_t, typename B::Ref>> rev_entries;
+        fwd_entries.reserve(batch_data.size());
+        rev_entries.reserve(batch_data.size());
+        for (const auto &[text, id] : batch_data) {
+            const auto canon = Pool::prepare_unpooled(op, bytes(text));
+            fwd_entries.emplace_back(canon, id);
+            rev_entries.emplace_back(id, canon.reference(op));
+        }
+        const auto next_fwd = Forward::prepare_sorted_batch(op, fwd_id, fwd_root, fwd_entries);
+        const auto next_rev = Reverse::prepare_sorted_batch(op, rev_id, rev_root, rev_entries);
+        std::move(op).commit();
+        fwd_root = next_fwd;
+        rev_root = next_rev;
+    }
+
+    const auto fwd_read = writer.tree(fwd_id);
+    const auto rev_read = writer.tree(rev_id);
+    EXPECT_EQ(gb::NumberAccess::raw(fwd_root.size()), expected.size());
+    EXPECT_EQ(gb::NumberAccess::raw(rev_root.size()), expected.size());
+    for (const auto &[text, id] : expected) {
+        EXPECT_EQ(Forward::find(fwd_read, fwd_root, bytes(text)), id);
+        const auto ref = Reverse::find(rev_read, rev_root, id);
+        ASSERT_TRUE(ref.has_value());
+        EXPECT_EQ(bt::DirectByteKeys<B>::view(rev_read, *ref).size(), text.size());
+        EXPECT_EQ(std::memcmp(bt::DirectByteKeys<B>::view(rev_read, *ref).data(), text.data(),
+                              text.size()),
+                  0);
+    }
+}

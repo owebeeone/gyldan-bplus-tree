@@ -29,20 +29,17 @@ struct FixedKeys {
         return std::bit_cast<Key>(representation);
     }
 
-    template <class Context>
-    static std::strong_ordering order(const Context &context, const Key &probe,
-                                      typename B::Ref held) {
-        const auto key = view(context, held);
+    static std::strong_ordering order_probes(const Key &left, const Key &right) {
         if constexpr (std::same_as<std::invoke_result_t<Compare, const Key &, const Key &>, bool>) {
-            if (Compare{}(probe, key)) {
+            if (Compare{}(left, right)) {
                 return std::strong_ordering::less;
             }
-            if (Compare{}(key, probe)) {
+            if (Compare{}(right, left)) {
                 return std::strong_ordering::greater;
             }
             return std::strong_ordering::equal;
         } else {
-            const auto ordering = Compare{}(probe, key);
+            const auto ordering = Compare{}(left, right);
             if (ordering < 0) {
                 return std::strong_ordering::less;
             }
@@ -51,6 +48,12 @@ struct FixedKeys {
             }
             return std::strong_ordering::equal;
         }
+    }
+
+    template <class Context>
+    static std::strong_ordering order(const Context &context, const Key &probe,
+                                      typename B::Ref held) {
+        return order_probes(probe, view(context, held));
     }
 
     template <class Context> static const Key &probe(const Context &, const Key &key) {

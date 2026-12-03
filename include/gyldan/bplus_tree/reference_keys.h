@@ -117,9 +117,13 @@ template <class B> struct DirectByteKeys {
         return detail::key_bytes<B>(context, held, detail::byte_key_tag);
     }
 
+    static std::strong_ordering order_probes(Probe left, Probe right) noexcept {
+        return detail::byte_order(left, right);
+    }
+
     template <class Context>
     static auto order(const Context &context, Probe probe, typename B::Ref held) {
-        return detail::byte_order(probe, view(context, held));
+        return order_probes(probe, view(context, held));
     }
 
     template <class Context> static Probe probe(const Context &, InsertKey key) {

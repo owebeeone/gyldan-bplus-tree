@@ -820,24 +820,26 @@ class BPlusTree {
         }
     }
 
-    using SortedByteEntries = std::span<const std::pair<KeyView, Value>>;
+    using SortedEntries = std::span<const std::pair<InsertKey, Value>>;
 
     static std::pair<Root, std::size_t> prepare_sorted_prefix(Mutation &operation, TreeId owner,
                                                               const Root &root,
-                                                              SortedByteEntries entries)
-        requires std::same_as<KeyPolicy, DirectByteKeys<B>>
+                                                              SortedEntries entries)
+        requires requires(const Probe &left, const Probe &right) {
+            KeyPolicy::order_probes(left, right);
+        }
     {
         Scope scoped(operation, owner);
         validate(scoped, root);
         Image leaf{{}, nullptr};
-        const auto first = entries.front().first;
-        auto ancestors = path(operation, owner, root, first, leaf);
-        auto index = lower(operation, *leaf.descriptor, leaf.entries.size(), first, false);
-        const auto matches = [&](KeyView key) {
-            return index < leaf.entries.size() && KeyPolicy::order(operation, key,
-                                                                   leaf.entries[index].key) == 0;
+        const auto first_probe = KeyPolicy::probe(operation, entries.front().first);
+        auto ancestors = path(operation, owner, root, first_probe, leaf);
+        auto index = lower(operation, *leaf.descriptor, leaf.entries.size(), first_probe, false);
+        const auto matches = [&](const Probe &key) {
+            return index < leaf.entries.size() &&
+                   KeyPolicy::order(operation, key, leaf.entries[index].key) == 0;
         };
-        if (matches(first)) {
+        if (matches(first_probe)) {
             leaf.entries[index].value = B::capture(operation.storage(), entries.front().second);
             operation.touch(owner);
             write(operation, leaf);
@@ -866,6 +868,7 @@ class BPlusTree {
                 break;
             }
         }
+        auto prev_probe = first_probe;
         std::size_t used = 0;
         for (;;) {
             leaf.entries.insert(leaf.entries.begin() + static_cast<std::ptrdiff_t>(index),
@@ -875,8 +878,8 @@ class BPlusTree {
             if (used == entries.size() || leaf.entries.size() == limit) {
                 break;
             }
-            const auto key = entries[used].first;
-            if (detail::byte_order(entries[used - 1].first, key) >= 0 ||
+            const auto key = KeyPolicy::probe(operation, entries[used].first);
+            if (KeyPolicy::order_probes(prev_probe, key) >= 0 ||
                 (!upper.is_null() && KeyPolicy::order(operation, key, upper) >= 0)) {
                 break;
             }
@@ -887,6 +890,7 @@ class BPlusTree {
             if (matches(key)) {
                 break;
             }
+            prev_probe = key;
         }
         operation.touch(owner);
         write(operation, leaf);
@@ -1010,23 +1014,24 @@ class BPlusTree {
         return prepared.outcome;
     }
 
-    // Group consecutive ascending byte-key inserts that fit in one leaf.
-    // Assignments and splits retain sequential insert_or_assign semantics.
-    // All groups become visible together to the writer's subsequent operations.
-    static void insert_sorted(typename B::Writer &writer, TreeId owner, Root &root,
-                              std::span<const std::pair<KeyView, Value>> entries)
-        requires std::same_as<KeyPolicy, DirectByteKeys<B>>
+    // Group consecutive ascending inserts that fit in one leaf within an active
+    // caller-owned Mutation. Assignments and splits retain sequential semantics.
+    static Root prepare_sorted_batch(Mutation &operation, TreeId owner, const Root &root,
+                                     std::span<const std::pair<InsertKey, Value>> entries)
+        requires requires(const Probe &left, const Probe &right) {
+            KeyPolicy::order_probes(left, right);
+        }
     {
         if (entries.empty()) {
-            return;
+            return root;
         }
-        Mutation operation(writer);
         try {
             auto next = root;
             while (!entries.empty()) {
                 if (next.is_empty() || entries.size() == 1) {
                     next = prepare_insert(operation, owner, next, entries.front().first,
-                                          entries.front().second).root;
+                                          entries.front().second)
+                               .root;
                     entries = entries.subspan(1);
                     continue;
                 }
@@ -1035,12 +1040,29 @@ class BPlusTree {
                 next = staged;
                 entries = entries.subspan(consumed);
             }
-            std::move(operation).commit();
-            root = next;
+            return next;
         } catch (...) {
             operation.fail();
             throw;
         }
+    }
+
+    // Group consecutive ascending key inserts that fit in one leaf.
+    // Assignments and splits retain sequential insert_or_assign semantics.
+    // All groups become visible together to the writer's subsequent operations.
+    static void insert_sorted(typename B::Writer &writer, TreeId owner, Root &root,
+                              std::span<const std::pair<InsertKey, Value>> entries)
+        requires requires(const Probe &left, const Probe &right) {
+            KeyPolicy::order_probes(left, right);
+        }
+    {
+        if (entries.empty()) {
+            return;
+        }
+        Mutation operation(writer);
+        const auto next = prepare_sorted_batch(operation, owner, root, entries);
+        std::move(operation).commit();
+        root = next;
     }
 
     static Erasure erase(typename B::Writer &writer, TreeId owner, Root &root, const Probe &key) {
